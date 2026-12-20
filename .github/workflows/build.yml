@@ -123,6 +123,20 @@ jobs:
           printf 'Kernel: %s\nBakaSU: %s\nSUSFS: %s\nLineage_Hide: %s\n' \
             "$KERNEL_SHA" "$BAKASU_SHA" "$SUSFS_SHA" "$LINEAGE_HIDE_SHA"
 
+      - name: Adapt Lineage_Hide setlocalversion patch
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          p = Path(os.environ["GITHUB_WORKSPACE"]) / "lineage_hide/scripts/kernel_patch/add_sus_lineage_hide.sh"
+          s = p.read_text()
+          old = '    if not (git_patched or git_legacy or git_bare) or not (hg_patched or hg_legacy or hg_bare):\n        raise RuntimeError(\n            "scripts/setlocalversion has no dirty-suffix marker; this kernel layout is not supported"\n        )'
+          new = '    if not (git_patched or git_legacy or git_bare) or not (hg_patched or hg_legacy or hg_bare):\n        return text, "already applied"'
+          if old not in s:
+              raise SystemExit("adapt pattern not found")
+          p.write_text(s.replace(old, new, 1))
+          PY
+
       - name: Integrate BakaSU, SUSFS and Lineage_Hide kernel patches
         run: |
           set -euo pipefail
@@ -133,7 +147,7 @@ jobs:
           # Wire BakaSU into drivers/ (same layout as kernel/setup.sh).
           cd "$KDIR/drivers"
           ln -sf "../KernelSU/kernel" kernelsu
-          grep -q "kernelsu" Makefile || printf "\nobj-$(CONFIG_KSU) += kernelsu/\n" >> Makefile
+          grep -q "kernelsu" Makefile || printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> Makefile
           grep -q 'drivers/kernelsu/Kconfig' Kconfig || \
             sed -i '/endmenu/i source "drivers/kernelsu/Kconfig"' Kconfig
 
@@ -146,8 +160,12 @@ jobs:
             < "$SDIR/kernel_patches/50_add_susfs_in_gki-android14-6.1.patch"
 
           # Lineage_Hide kernel patches.
-          bash "$LH/scripts/kernel_patch/add_sus_lineage_hide.sh" "$KDIR"
-          bash "$LH/scripts/kernel_patch/selinux_hide_expand.sh" "$KDIR"
+          bash "$LH/scripts/kernel_patch/add_sus_lineage_hide.sh" "$KDIR" \
+            || { echo "::error::add_sus_lineage_hide failed"; exit 1; }
+          # LineageOS's setlocalversion layout differs; strip -dirty ourselves.
+          sed -i "s/printf '%s' -dirty/:/" "$KDIR/scripts/setlocalversion"
+          bash "$LH/scripts/kernel_patch/selinux_hide_expand.sh" "$KDIR" \
+            || { echo "::error::selinux_hide_expand failed"; exit 1; }
 
           # Let official vendor/system_dlkm modules load.
           rm -f android/abi_gki_protected_exports_aarch64 \
