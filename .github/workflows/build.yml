@@ -1,0 +1,310 @@
+name: Build corvette BakaSU + SUSFS + Lineage_Hide
+
+on:
+  workflow_dispatch:
+    inputs:
+      lineage_branch:
+        description: 'LineageOS kernel branch'
+        required: true
+        default: 'lineage-23.2'
+        type: string
+      kernel_commit:
+        description: 'LineageOS kernel commit (match your installed ROM)'
+        required: true
+        default: '311084c0cf6df5ff8f391532aae1f1b076ac2245'
+        type: string
+      bakasu_ref:
+        description: 'BakaSU branch/tag/commit'
+        required: true
+        default: 'main'
+        type: string
+      susfs_branch:
+        description: 'simonpunk/susfs4ksu branch'
+        required: true
+        default: 'gki-android14-6.1'
+        type: string
+      lineage_hide_ref:
+        description: 'Lineage_Hide branch/tag'
+        required: true
+        default: 'main'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: corvette-bakasu-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Checkout builder repo
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential cpio curl flex git kmod libelf-dev \
+            libssl-dev lz4 python3 rsync unzip zip zstd dwarves pahole
+
+      - name: Fetch AOSP Clang r563880c
+        id: clang
+        run: |
+          set -euo pipefail
+          PREBUILTS_DIR="$GITHUB_WORKSPACE/toolchain-repo"
+          git clone --depth=1 --filter=blob:none --no-checkout \
+            --branch android-16.0.0_r4 \
+            https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86 \
+            "$PREBUILTS_DIR"
+          cd "$PREBUILTS_DIR"
+          git sparse-checkout init --cone
+          git sparse-checkout set clang-r563880c
+          git checkout
+          CLANG_DIR="$PREBUILTS_DIR/clang-r563880c"
+          "$CLANG_DIR/bin/clang" --version
+          echo "clang_dir=$CLANG_DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Clone kernel, BakaSU, SUSFS and Lineage_Hide
+        id: sources
+        run: |
+          set -euo pipefail
+          KROOT="$GITHUB_WORKSPACE/src/kernel/oneplus"
+          KDIR="$KROOT/sm8650"
+          mkdir -p "$KROOT"
+          git clone --depth=100 --branch "${{ inputs.lineage_branch }}" \
+            https://github.com/LineageOS/android_kernel_oneplus_sm8650.git \
+            "$KDIR"
+          git clone --depth=1 --branch "${{ inputs.lineage_branch }}" \
+            https://github.com/LineageOS/android_kernel_oneplus_sm8650-modules.git \
+            "$KROOT/sm8650-modules"
+          git clone --depth=1 --branch "${{ inputs.lineage_branch }}" \
+            https://github.com/LineageOS/android_kernel_oneplus_sm8650-devicetrees.git \
+            "$KROOT/sm8650-devicetrees"
+
+          cd "$KDIR"
+          COMMIT="${{ inputs.kernel_commit }}"
+          if [ -n "$COMMIT" ]; then
+            if ! git cat-file -e "${COMMIT}^{commit}" 2>/dev/null; then
+              git fetch --depth=500 origin "${{ inputs.lineage_branch }}" || true
+            fi
+            git checkout --detach "$COMMIT"
+            echo "Kernel commit: $(git rev-parse HEAD)"
+          fi
+          KERNEL_SHA="$(git rev-parse --short=12 HEAD)"
+
+          git clone --branch "${{ inputs.bakasu_ref }}" \
+            https://github.com/Baka-SU/BakaSU.git "$KDIR/KernelSU"
+          BAKASU_SHA="$(git -C "$KDIR/KernelSU" rev-parse --short=10 HEAD)"
+
+          git clone --depth=1 --branch "${{ inputs.susfs_branch }}" \
+            https://gitlab.com/simonpunk/susfs4ksu.git \
+            "$GITHUB_WORKSPACE/susfs4ksu"
+          SUSFS_SHA="$(git -C "$GITHUB_WORKSPACE/susfs4ksu" rev-parse --short=10 HEAD)"
+
+          git clone --depth=1 --branch "${{ inputs.lineage_hide_ref }}" \
+            https://github.com/3515615107/Lineage_Hide.git \
+            "$GITHUB_WORKSPACE/lineage_hide"
+          LINEAGE_HIDE_SHA="$(git -C "$GITHUB_WORKSPACE/lineage_hide" rev-parse --short=10 HEAD)"
+
+          echo "kdir=$KDIR" >> "$GITHUB_OUTPUT"
+          echo "kernel_sha=$KERNEL_SHA" >> "$GITHUB_OUTPUT"
+          echo "bakasu_sha=$BAKASU_SHA" >> "$GITHUB_OUTPUT"
+          echo "susfs_sha=$SUSFS_SHA" >> "$GITHUB_OUTPUT"
+          echo "lineage_hide_sha=$LINEAGE_HIDE_SHA" >> "$GITHUB_OUTPUT"
+          printf 'Kernel: %s\nBakaSU: %s\nSUSFS: %s\nLineage_Hide: %s\n' \
+            "$KERNEL_SHA" "$BAKASU_SHA" "$SUSFS_SHA" "$LINEAGE_HIDE_SHA"
+
+      - name: Integrate BakaSU, SUSFS and Lineage_Hide kernel patches
+        run: |
+          set -euo pipefail
+          KDIR="${{ steps.sources.outputs.kdir }}"
+          SDIR="$GITHUB_WORKSPACE/susfs4ksu"
+          LH="$GITHUB_WORKSPACE/lineage_hide"
+
+          # Wire BakaSU into drivers/ (same layout as kernel/setup.sh).
+          cd "$KDIR/drivers"
+          ln -sf "../KernelSU/kernel" kernelsu
+          grep -q "kernelsu" Makefile || printf "\nobj-$(CONFIG_KSU) += kernelsu/\n" >> Makefile
+          grep -q 'drivers/kernelsu/Kconfig' Kconfig || \
+            sed -i '/endmenu/i source "drivers/kernelsu/Kconfig"' Kconfig
+
+          # SUSFS kernel-side patch.
+          cd "$KDIR"
+          cp -v "$SDIR/kernel_patches/fs/susfs.c" fs/susfs.c
+          cp -v "$SDIR/kernel_patches/include/linux/susfs.h" include/linux/susfs.h
+          cp -v "$SDIR/kernel_patches/include/linux/susfs_def.h" include/linux/susfs_def.h
+          patch -p1 --forward --batch --fuzz=3 \
+            < "$SDIR/kernel_patches/50_add_susfs_in_gki-android14-6.1.patch"
+
+          # Lineage_Hide kernel patches.
+          bash "$LH/scripts/kernel_patch/add_sus_lineage_hide.sh" "$KDIR"
+          bash "$LH/scripts/kernel_patch/selinux_hide_expand.sh" "$KDIR"
+
+          # Let official vendor/system_dlkm modules load.
+          rm -f android/abi_gki_protected_exports_aarch64 \
+                android/abi_gki_protected_exports_x86_64
+
+      - name: Configure kernel
+        run: |
+          set -euo pipefail
+          KDIR="${{ steps.sources.outputs.kdir }}"
+          OUT="$GITHUB_WORKSPACE/out"
+          export PATH="${{ steps.clang.outputs.clang_dir }}/bin:$PATH"
+          MAKE_ARGS=(
+            O="$OUT" ARCH=arm64 LLVM=1 LLVM_IAS=1
+            HOSTCC=clang HOSTCXX=clang++ HOSTLD=ld.lld HOSTAR=llvm-ar
+            CONFIG_OPLUS_DEVICE_DTBS=y CONFIG_CORVETTE_DTB=y
+          )
+          cd "$KDIR"
+          make "${MAKE_ARGS[@]}" gki_defconfig
+          ARCH=arm64 scripts/kconfig/merge_config.sh -m -O "$OUT" \
+            "$OUT/.config" \
+            arch/arm64/configs/vendor/pineapple_GKI.config \
+            arch/arm64/configs/vendor/oplus/pineapple_GKI.config
+          scripts/config --file "$OUT/.config" \
+            -e KSU -d KSU_DEBUG \
+            -d KSU_TRACEPOINT_HOOK -d KSU_MANUAL_HOOK -e KSU_SUSFS \
+            -e KSU_SUSFS_SUS_PATH \
+            -e KSU_SUSFS_SUS_MOUNT \
+            -e KSU_SUSFS_SUS_KSTAT \
+            -e KSU_SUSFS_SPOOF_UNAME \
+            -e KSU_SUSFS_ENABLE_LOG \
+            -e KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
+            -e KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
+            -e KSU_SUSFS_OPEN_REDIRECT \
+            -e KSU_SUSFS_SUS_MAP \
+            -e KSU_SUSFS_PRIORITY_UID_FILTER \
+            -e KSU_SUSFS_LINEAGE_HIDE \
+            -e KSU_SELINUX_HIDE_EXPAND \
+            -d WERROR
+          make "${MAKE_ARGS[@]}" olddefconfig
+          for c in \
+            CONFIG_KSU=y \
+            CONFIG_KSU_SUSFS=y \
+            CONFIG_KSU_SUSFS_LINEAGE_HIDE=y \
+            CONFIG_KSU_SELINUX_HIDE_EXPAND=y \
+            CONFIG_MODVERSIONS=y \
+            CONFIG_OVERLAY_FS=y
+          do
+            grep -qx "$c" "$OUT/.config" || {
+              echo "::error::Missing required kernel config: $c"
+              exit 1
+            }
+          done
+          grep -E '^CONFIG_(KSU|KSU_SUSFS|KSU_SUSFS_LINEAGE_HIDE|KSU_SELINUX_HIDE_EXPAND|MODVERSIONS)=' \
+            "$OUT/.config" || true
+
+      - name: Build kernel Image
+        run: |
+          set -euo pipefail
+          KDIR="${{ steps.sources.outputs.kdir }}"
+          OUT="$GITHUB_WORKSPACE/out"
+          export PATH="${{ steps.clang.outputs.clang_dir }}/bin:$PATH"
+          MAKE_ARGS=(
+            O="$OUT" ARCH=arm64 LLVM=1 LLVM_IAS=1
+            HOSTCC=clang HOSTCXX=clang++ HOSTLD=ld.lld HOSTAR=llvm-ar
+            CONFIG_OPLUS_DEVICE_DTBS=y CONFIG_CORVETTE_DTB=y
+          )
+          cd "$KDIR"
+          make -j"$(nproc)" "${MAKE_ARGS[@]}" Image
+          test -s "$OUT/arch/arm64/boot/Image"
+          KREL="$(cat "$OUT/include/config/kernel.release")"
+          echo "Built kernel release: $KREL"
+          case "$KREL" in
+            *-dirty*) echo "::error::kernel release contains -dirty"; exit 1 ;;
+          esac
+
+      - name: Package AnyKernel3, BakaSU manager and SUSFS helper
+        run: |
+          set -euo pipefail
+          OUT="$GITHUB_WORKSPACE/out"
+          DIST="$GITHUB_WORKSPACE/dist"
+          mkdir -p "$DIST"
+          KREL="$(cat "$OUT/include/config/kernel.release")"
+
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git \
+            "$GITHUB_WORKSPACE/AnyKernel3"
+          cat > "$GITHUB_WORKSPACE/AnyKernel3/anykernel.sh" <<'AK3'
+          ### AnyKernel3 Ramdisk Mod Script
+          ### Configured for OnePlus Ace 3 Pro (corvette) - LineageOS 23.2
+          properties() { '
+          kernel.string=LineageOS 23.2 + BakaSU + SUSFS + Lineage_Hide for OnePlus Ace 3 Pro (corvette)
+          do.devicecheck=0
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=corvette
+          device.name2=OP5D06L1
+          device.name3=PJX110
+          supported.versions=15-16
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; }
+          block=boot
+          is_slot_device=1
+          ramdisk_compression=auto
+          patch_vbmeta_flag=auto
+          . tools/ak3-core.sh
+          split_boot
+          flash_boot
+          AK3
+
+          cp "$OUT/arch/arm64/boot/Image" "$GITHUB_WORKSPACE/AnyKernel3/Image"
+          cd "$GITHUB_WORKSPACE/AnyKernel3"
+          rm -rf .git README.md
+          zip -r9 "$DIST/AK3_corvette_${KREL}_BakaSU_SUSFS_LineageHide.zip" ./*
+
+          if [ -d "$GITHUB_WORKSPACE/susfs4ksu/ksu_module_susfs" ]; then
+            cd "$GITHUB_WORKSPACE/susfs4ksu/ksu_module_susfs"
+            zip -r9 "$DIST/ksu_module_susfs.zip" ./*
+          fi
+
+          curl -fsSL -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+            https://api.github.com/repos/Baka-SU/BakaSU/releases/latest \
+            -o "$GITHUB_WORKSPACE/bakasu-release.json" \
+            || echo "::warning::BakaSU release API failed; download the manager manually"
+          python3 - "$GITHUB_WORKSPACE/bakasu-release.json" <<'PY' > "$GITHUB_WORKSPACE/bakasu-manager-url" || true
+          import json, sys
+          data = json.load(open(sys.argv[1]))
+          for asset in data["assets"]:
+              name = asset["name"]
+              if name.endswith("arm64-v8a-release.apk") and "wear" not in name:
+                  print(asset["browser_download_url"])
+                  break
+          else:
+              raise SystemExit("BakaSU arm64 manager asset not found")
+          PY
+          if [ -s "$GITHUB_WORKSPACE/bakasu-manager-url" ]; then
+            curl -fsSL "$(cat "$GITHUB_WORKSPACE/bakasu-manager-url")" \
+              -o "$DIST/BakaSU_manager.apk" \
+              || echo "::warning::BakaSU manager download failed; get it manually"
+          else
+            echo "::warning::BakaSU manager asset not found; get it manually"
+          fi
+
+          cat > "$DIST/BUILD_INFO.txt" <<EOF
+          Kernel commit: ${{ steps.sources.outputs.kernel_sha }}
+          BakaSU: ${{ steps.sources.outputs.bakasu_sha }}
+          SUSFS: ${{ steps.sources.outputs.susfs_sha }}
+          Lineage_Hide: ${{ steps.sources.outputs.lineage_hide_sha }}
+          Kernel release: $KREL
+          EOF
+          ls -lh "$DIST"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: corvette-bakasu-susfs-${{ github.run_number }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
