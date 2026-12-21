@@ -167,6 +167,276 @@ jobs:
           bash "$LH/scripts/kernel_patch/selinux_hide_expand.sh" "$KDIR" \
             || { echo "::error::selinux_hide_expand failed"; exit 1; }
 
+          # SUSFS's manual selinux_hide hook (selinux_hide_susfs.c) makes the
+          # selinux_hide_auto.c guards above dead code.  Add the same guards to
+          # the SUSFS selinuxfs/hooks paths that are actually compiled in.
+          python3 - "$KDIR" <<'PY'
+          #!/usr/bin/env python3
+          """Add the Lineage_Hide selinux_hide guards to the SUSFS selinuxfs hooks.
+
+          Lineage_Hide's selinux_hide_expand.sh only patches
+          kernel/feature/selinux_hide/selinux_hide_auto.c.  When the SUSFS kernel patch
+          is present, BakaSU detects the SUSFS manual hook in security/selinux/hooks.c
+          and compiles selinux_hide_susfs.c instead, so the auto hooks and their guards
+          are never used.
+
+          This script adds equivalent guards to the SUSFS-modified selinuxfs.c and
+          hooks.c (the code paths that are actually active):
+
+            * susfs_sel_write_access()      - reject shell+su, fsck_untrusted and blocked contexts
+            * susfs_sel_write_context()     - reject blocked contexts
+            * susfs_selinux_setprocattr()   - reject blocked contexts
+            * susfs_selinux_inode_setxattr()- reject blocked contexts
+
+          The guards only run in the SUSFS paths that are already limited to app UIDs
+          (uid >= 10000) with ksu_selinux_hide_running.  root/shell (uid < 10000) is not
+          affected.
+
+          Usage: python3 susfs_selinux_hide_guard.py <kernel-root>
+          """
+
+          import os
+          import sys
+
+          BLOCKED_LIST = '''static const char *const ksu_selinux_hide_blocked_contexts[] = {
+          \t"u:r:ksu:s0",
+          \t"u:object_r:ksu_file:s0",
+          \t"u:r:magisk:s0",
+          \t"u:object_r:magisk_file:s0",
+          \t"u:object_r:lsposed_file:s0",
+          \t"u:r:droidspacesd:s0",
+          \t"u:r:msd_app:s0",
+          \t"u:r:msd_daemon:s0",
+          \t"u:object_r:xposed_data:s0",
+          \t"u:r:adbroot:s0",
+          \t"u:object_r:xposed_file:s0",
+          \t"u:object_r:zygisk_file:s0",
+          \t"u:object_r:yukizygisk_file:s0",
+          \t"u:r:kp:s0",
+          };
+          '''
+
+          HELPERS_TEXT = '''#ifdef CONFIG_KSU_SELINUX_HIDE_EXPAND
+          ''' + BLOCKED_LIST + '''
+          static bool ksu_selinux_hide_blocked_context_text(const char *text, size_t size)
+          {
+          \tsize_t i;
+
+          \tif (!text || !size)
+          \t\treturn false;
+          \tfor (i = 0; i < sizeof(ksu_selinux_hide_blocked_contexts) / sizeof(ksu_selinux_hide_blocked_contexts[0]); i++) {
+          \t\tif (strnstr(text, ksu_selinux_hide_blocked_contexts[i], size))
+          \t\t\treturn true;
+          \t}
+          \treturn false;
+          }
+          #endif
+
+          '''
+
+          HELPERS_VALUE = '''#ifdef CONFIG_KSU_SELINUX_HIDE_EXPAND
+          ''' + BLOCKED_LIST + '''
+          static bool ksu_selinux_hide_blocked_context(const void *value, size_t size)
+          {
+          \tconst char *context = (const char *)value;
+          \tsize_t context_len, i;
+
+          \tif (!context || !size)
+          \t\treturn false;
+          \tcontext_len = strnlen(context, size);
+          \tfor (i = 0; i < sizeof(ksu_selinux_hide_blocked_contexts) / sizeof(ksu_selinux_hide_blocked_contexts[0]); i++) {
+          \t\tconst char *blocked = ksu_selinux_hide_blocked_contexts[i];
+          \t\tsize_t blocked_len = strlen(blocked);
+
+          \t\tif (context_len >= blocked_len &&
+          \t\t    !memcmp(context, blocked, blocked_len) &&
+          \t\t    (context_len == blocked_len || context[blocked_len] == ':'))
+          \t\t\treturn true;
+          \t}
+          \treturn false;
+          }
+          #endif
+
+          '''
+
+
+          def replace_once(text, old, new, label):
+              count = text.count(old)
+              if count != 1:
+                  raise RuntimeError("%s: anchor found %d times (expected 1)" % (label, count))
+              return text.replace(old, new, 1)
+
+
+          def replace_first_after(text, marker, old, new, label):
+              """Replace the first occurrence of old inside the function that starts at marker."""
+              start = text.find(marker)
+              if start < 0:
+                  raise RuntimeError("%s: function marker not found" % label)
+              idx = text.find(old, start)
+              if idx < 0:
+                  raise RuntimeError("%s: anchor not found inside function" % label)
+              return text[:idx] + new + text[idx + len(old):]
+
+
+          def patch_selinuxfs(text):
+              if "ksu_selinux_hide_blocked_context_text" in text:
+                  return text, False
+
+              old_func = "static ssize_t susfs_sel_write_context(struct file *file, char *buf, size_t size)"
+              text = replace_once(text, old_func, HELPERS_TEXT + old_func, "selinuxfs: helpers")
+
+              old_ctx = """\tlength = avc_has_perm(&selinux_state,
+          \t\t\t      current_sid(), SECINITSID_SECURITY,
+          \t\t\t      SECCLASS_SECURITY, SECURITY__CHECK_CONTEXT, NULL);
+          \tif (length)
+          \t\tgoto out;
+
+          \tlength = susfs_security_context_to_sid(state, buf, size, &sid, GFP_KERNEL);"""
+              new_ctx = """\tlength = avc_has_perm(&selinux_state,
+          \t\t\t      current_sid(), SECINITSID_SECURITY,
+          \t\t\t      SECCLASS_SECURITY, SECURITY__CHECK_CONTEXT, NULL);
+          \tif (length)
+          \t\tgoto out;
+
+          #ifdef CONFIG_KSU_SELINUX_HIDE_EXPAND
+          \tif (ksu_selinux_hide_blocked_context_text(buf, size)) {
+          \t\tlength = -EINVAL;
+          \t\tgoto out;
+          \t}
+          #endif
+
+          \tlength = susfs_security_context_to_sid(state, buf, size, &sid, GFP_KERNEL);"""
+              text = replace_once(text, old_ctx, new_ctx, "selinuxfs: write_context guard")
+
+              old_access = """static ssize_t susfs_sel_write_access(struct file *file, char *buf, size_t size)
+          {
+          \tstruct selinux_fs_info *fsi = file_inode(file)->i_sb->s_fs_info;
+          \tstruct selinux_state *state = fsi->state;
+          \tchar *scon = NULL, *tcon = NULL;
+          \tu32 ssid, tsid;
+          \tu16 tclass;
+          \tstruct av_decision avd;
+          \tssize_t length;
+
+          \tlength = avc_has_perm(&selinux_state,
+          \t\t\t      current_sid(), SECINITSID_SECURITY,
+          \t\t\t      SECCLASS_SECURITY, SECURITY__COMPUTE_AV, NULL);
+          \tif (length)
+          \t\tgoto out;
+          """
+              new_access = old_access + """
+          #ifdef CONFIG_KSU_SELINUX_HIDE_EXPAND
+          \tif ((strnstr(buf, "u:r:shell:s0", size) && strnstr(buf, "u:r:su:s0", size)) ||
+          \t    strnstr(buf, "u:r:fsck_untrusted:s0", size) ||
+          \t    ksu_selinux_hide_blocked_context_text(buf, size)) {
+          \t\tlength = -EINVAL;
+          \t\tgoto out;
+          \t}
+          #endif
+          """
+              text = replace_once(text, old_access, new_access, "selinuxfs: write_access guard")
+              return text, True
+
+
+          def patch_hooks(text):
+              if "ksu_selinux_hide_blocked_context(const void *value" in text:
+                  return text, False
+
+              old_func = "static int susfs_selinux_inode_setxattr(struct user_namespace *mnt_userns,"
+              text = replace_once(text, old_func, HELPERS_VALUE + old_func, "hooks: helpers")
+
+              old_inode = """\t\t/* Not an attribute we recognize, so just check the
+          \t\t   ordinary setattr permission. */
+          \t\treturn dentry_has_perm(current_cred(), dentry, FILE__SETATTR);
+          \t}
+
+          \tif (!selinux_initialized(&selinux_state))
+          \t\treturn (inode_owner_or_capable(mnt_userns, inode) ? 0 : -EPERM);
+          """
+              new_inode = """\t\t/* Not an attribute we recognize, so just check the
+          \t\t   ordinary setattr permission. */
+          \t\treturn dentry_has_perm(current_cred(), dentry, FILE__SETATTR);
+          \t}
+
+          #ifdef CONFIG_KSU_SELINUX_HIDE_EXPAND
+          \tif (ksu_selinux_hide_blocked_context(value, size))
+          \t\treturn -EINVAL;
+          #endif
+
+          \tif (!selinux_initialized(&selinux_state))
+          \t\treturn (inode_owner_or_capable(mnt_userns, inode) ? 0 : -EPERM);
+          """
+              text = replace_first_after(text, old_func, old_inode, new_inode, "hooks: inode_setxattr guard")
+
+              old_proc = """\t\t\terror = security_context_to_sid_force(
+          \t\t\t\t\t\t      &selinux_state,
+          \t\t\t\t\t\t      value, size, &sid);
+          \t\t}
+          \t\tif (error)
+          \t\t\treturn error;
+          \t}
+
+          \tnew = prepare_creds();
+          """
+              new_proc = """\t\t\terror = security_context_to_sid_force(
+          \t\t\t\t\t\t      &selinux_state,
+          \t\t\t\t\t\t      value, size, &sid);
+          \t\t}
+          \t\tif (error)
+          \t\t\treturn error;
+          #ifdef CONFIG_KSU_SELINUX_HIDE_EXPAND
+          \t\tif (ksu_selinux_hide_blocked_context(value, size))
+          \t\t\treturn -EINVAL;
+          #endif
+          \t}
+
+          \tnew = prepare_creds();
+          """
+              text = replace_first_after(
+                  text,
+                  "static int susfs_selinux_setprocattr(const char *name, void *value, size_t size)",
+                  old_proc, new_proc, "hooks: setprocattr guard")
+              return text, True
+
+
+          def main():
+              if len(sys.argv) != 2:
+                  print(__doc__)
+                  return 2
+              root = os.path.abspath(sys.argv[1])
+              targets = [
+                  (os.path.join(root, "security", "selinux", "selinuxfs.c"), patch_selinuxfs),
+                  (os.path.join(root, "security", "selinux", "hooks.c"), patch_hooks),
+              ]
+              for path, fn in targets:
+                  if not os.path.isfile(path):
+                      raise RuntimeError("missing file: %s" % path)
+                  with open(path, "r", encoding="utf-8", errors="surrogateescape", newline="") as fh:
+                      text = fh.read()
+                  new_text, changed = fn(text)
+                  if not changed:
+                      print("already applied:", path)
+                      continue
+                  tmp = path + ".selinux_hide_guard.tmp"
+                  with open(tmp, "w", encoding="utf-8", errors="surrogateescape", newline="") as fh:
+                      fh.write(new_text)
+                  os.replace(tmp, path)
+                  print("patched:", path)
+              print("SUSFS selinux_hide guards are in place")
+              return 0
+
+
+          if __name__ == "__main__":
+              try:
+                  sys.exit(main())
+              except Exception as exc:
+                  print("error: %s" % exc, file=sys.stderr)
+                  sys.exit(1)
+          PY
+          grep -q "ksu_selinux_hide_blocked_context_text" "$KDIR/security/selinux/selinuxfs.c"
+          grep -q "ksu_selinux_hide_blocked_context(" "$KDIR/security/selinux/hooks.c"
+          echo "SUSFS selinux_hide guards verified"
+
           # Let official vendor/system_dlkm modules load.
           rm -f android/abi_gki_protected_exports_aarch64 \
                 android/abi_gki_protected_exports_x86_64
